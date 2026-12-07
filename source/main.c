@@ -17,7 +17,7 @@
 #define W 256
 #define H 192
 #define MAXFISH 16
-#define HIST 28
+#define BODY 10
 #define NRIP 12
 #define NBUB 8
 #define R_GATHER 130
@@ -27,15 +27,18 @@
 // ---------------------------------------------------------------- settings
 enum { S_FISH, S_SPEED, S_SHY, S_HOLD, S_WATER, S_BUB, NSET };
 
-static int cfg[NSET]                 = { 12, 3, 3, 3, 0, 1 };
+static int cfg[NSET]                 = { 12, 3, 3, 3, 0, 0 };
 static const int cfg_min[NSET]       = {  4, 1, 1, 1, 0, 0 };
-static const int cfg_max[NSET]       = { 16, 5, 5, 5, 3, 1 };
+static const int cfg_max[NSET]       = { 16, 5, 5, 5, 4, 1 };
 static const char *cfg_name[NSET]    = { "FISH", "SPEED", "SHY", "HOLD TIME", "WATER", "BUBBLES" };
 static const int speed_mult[5]       = { 6, 8, 10, 13, 16 };      // x0.1
 static const int hold_frames[5]      = { 15, 30, 45, 75, 105 };   // 60 = 1 second
-static const char *water_name[4]     = { "LAGOON", "GREEN", "SUNSET", "DEEP" };
+static const char *water_name[5]     = { "IMAGE", "LAGOON", "GREEN", "SUNSET", "DEEP" };
 
-// top colour (r,g,b) then bottom colour (r,g,b), 0..31 each
+// the picture used when WATER = IMAGE (see bgimage.c)
+extern const unsigned short bg_image[];
+
+// top colour (r,g,b) then bottom colour (r,g,b), 0..31 each (WATER = LAGOON, GREEN, ...)
 static const int water[4][6] = {
     { 4, 21, 28,   1, 12, 21 },
     { 6, 24, 14,   1, 13,  7 },
@@ -54,7 +57,7 @@ typedef struct {
     int size;             // 0 small, 1 normal, 2 big
     int scare, fx, fy;    // scare frames left, flee direction (8.8 unit vector)
     u16 c1, c2;
-    int hx[HIST], hy[HIST], hi;
+    int sx[BODY], sy[BODY];   // body segments, 8.8 fixed point
 } Fish;
 
 typedef struct { int x, y, r, on; } Ripple;
@@ -261,7 +264,11 @@ static void draw_ui(int sel) {
 
 // ---------------------------------------------------------------- pond scene
 static void make_bg(void) {
-    const int *w = water[cfg[S_WATER]];
+    if (cfg[S_WATER] == 0) {
+        memcpy(bg, bg_image, W * H * 2);
+        return;
+    }
+    const int *w = water[cfg[S_WATER] - 1];
     for (int y = 0; y < H; y++) {
         for (int x = 0; x < W; x++) {
             int s = (x * 3 + y * 2) % 40;
@@ -306,6 +313,9 @@ static void apply_speed(void) {
     }
 }
 
+// distance between body segments (8.8 fixed point): small, normal, big fish
+static const int seg_space[3] = { 460, 600, 760 };
+
 static void init_fish(void) {
     for (int i = 0; i < MAXFISH; i++) {
         Fish *f = &fish[i];
@@ -321,11 +331,17 @@ static void init_fish(void) {
         f->vx = f->wx; f->vy = f->wy;
         f->scare = 0; f->fx = 0; f->fy = 0;
         f->c1 = pal[i % 6][0]; f->c2 = pal[i % 6][1];
-        for (int k = 0; k < HIST; k++) { f->hx[k] = f->x >> 8; f->hy[k] = f->y >> 8; }
-        f->hi = 0;
     }
     apply_speed();
-    for (int i = 0; i < MAXFISH; i++) { fish[i].vx = fish[i].wx; fish[i].vy = fish[i].wy; }
+    for (int i = 0; i < MAXFISH; i++) {
+        Fish *f = &fish[i];
+        f->vx = f->wx; f->vy = f->wy;
+        int ux = f->wx * 256 / f->spd, uy = f->wy * 256 / f->spd;   // unit vector
+        for (int k = 0; k < BODY; k++) {
+            f->sx[k] = f->x - ux * seg_space[f->size] * k / 256;
+            f->sy[k] = f->y - uy * seg_space[f->size] * k / 256;
+        }
+    }
 }
 
 static void init_bubble(Bubble *b, int anywhere) {
@@ -363,6 +379,23 @@ static void rotate_wander(Fish *f) {
     int ny = f->wy + ((f->wx * e) >> 8);
     f->wx = nx; f->wy = ny;
     setlen(&f->wx, &f->wy, f->spd);
+}
+
+// The head is the fish position; every other segment follows the one in front of it
+// at a fixed distance, so the body never stretches however fast the fish swims.
+static void update_body(Fish *f) {
+    int sp = seg_space[f->size];
+    f->sx[0] = f->x;
+    f->sy[0] = f->y;
+    for (int k = 1; k < BODY; k++) {
+        int dx = clampi(f->sx[k - 1] - f->sx[k], -8000, 8000);
+        int dy = clampi(f->sy[k - 1] - f->sy[k], -8000, 8000);
+        int d = sqrt32(dx * dx + dy * dy);
+        if (d > sp) {
+            f->sx[k] = f->sx[k - 1] - dx * sp / d;
+            f->sy[k] = f->sy[k - 1] - dy * sp / d;
+        }
+    }
 }
 
 static void update_fish(int hold, int tx, int ty) {
@@ -425,10 +458,7 @@ static void update_fish(int hold, int tx, int ty) {
             if (f->vy > 0) f->vy = -f->vy;
         }
 
-        px = f->x >> 8; py = f->y >> 8;
-        f->hi = (f->hi + 1) % HIST;
-        f->hx[f->hi] = px;
-        f->hy[f->hi] = py;
+        update_body(f);
     }
 }
 
@@ -443,6 +473,7 @@ static void update_bubbles(void) {
 }
 
 static void draw_pads(void) {
+    if (cfg[S_WATER] == 0) return;   // the picture has no lily pads
     for (int i = 0; i < 3; i++) {
         int x = pads[i][0], y = pads[i][1], r = pads[i][2];
         for (int dy = -r; dy <= r; dy++) {
@@ -460,63 +491,62 @@ static void draw_pads(void) {
     }
 }
 
-// Draw circles along the line from (x0,y0) to (x1,y1) so fast fish keep a solid body.
-static void body_line(u16 *p, int x0, int y0, int x1, int y1, int r, u16 c, int shadow_amt) {
-    int dx = x1 - x0, dy = y1 - y0;
-    int m = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
-    int n = m / (r > 0 ? r : 1);
-    if (n > 8) n = 8;
-    for (int s = 0; s <= n; s++) {
-        int cx = x0 + dx * s / (n + 1), cy = y0 + dy * s / (n + 1);
-        if (shadow_amt) shadow_circle(p, cx + 3, cy + 4, r + 1, shadow_amt);
-        else fill_circle(p, cx, cy, r, c);
-    }
-}
-
 static void render(int t) {
-    // water with a gentle shimmer (each row slides 0 or +-1 pixel)
-    for (int y = 0; y < H; y++) {
-        int a = (t * 300 + y * 700) & 32767;
-        int dx = (sinLerp(a) * 3) / 8192;
-        u16 *dst = buf + y * W, *src = bg + y * W;
-        if (dx == 0) {
-            memcpy(dst, src, W * 2);
-        } else if (dx > 0) {
-            memcpy(dst + dx, src, (W - dx) * 2);
-            memcpy(dst, src + W - dx, dx * 2);
-        } else {
-            int m = -dx;
-            memcpy(dst, src + m, (W - m) * 2);
-            memcpy(dst + W - m, src, m * 2);
+    if (cfg[S_WATER] == 0) {
+        memcpy(buf, bg, W * H * 2);
+    } else {
+        // drawn water with a gentle shimmer (each row slides 0 or +-1 pixel)
+        for (int y = 0; y < H; y++) {
+            int a = (t * 300 + y * 700) & 32767;
+            int dx = (sinLerp(a) * 3) / 8192;
+            u16 *dst = buf + y * W, *src = bg + y * W;
+            if (dx == 0) {
+                memcpy(dst, src, W * 2);
+            } else if (dx > 0) {
+                memcpy(dst + dx, src, (W - dx) * 2);
+                memcpy(dst, src + W - dx, dx * 2);
+            } else {
+                int m = -dx;
+                memcpy(dst, src + m, (W - m) * 2);
+                memcpy(dst + W - m, src, m * 2);
+            }
         }
     }
 
-    // body = 10 round segments taken from the fish's recent positions
-    static const int segoff[10] = { 0, 2, 4, 6, 8, 10, 13, 16, 19, 22 };
-    static const int segr[3][10] = {
+    static const int segr[3][BODY] = {
         { 2, 2, 2, 2, 2, 1, 1, 1, 1, 1 },
         { 3, 3, 3, 3, 3, 2, 2, 2, 1, 1 },
         { 4, 4, 4, 4, 4, 3, 3, 2, 2, 1 },
     };
     int n = cfg[S_FISH];
+    int px[MAXFISH][BODY], py[MAXFISH][BODY];
 
-    // shadows first (every other segment is enough), then fish tail to head
+    // body positions, with a little tail wiggle so the fish look alive
     for (int i = 0; i < n; i++) {
         Fish *f = &fish[i];
-        for (int k = 0; k < 10; k += 2) {
-            int a = (f->hi - segoff[k] + HIST) % HIST;
-            int b = (f->hi - segoff[k + 1] + HIST) % HIST;
-            body_line(buf, f->hx[a], f->hy[a], f->hx[b], f->hy[b], segr[f->size][k], 0, 5);
+        int sp = seg_space[f->size];
+        for (int k = 0; k < BODY; k++) {
+            int x = f->sx[k], y = f->sy[k];
+            if (k >= 3) {
+                int bx = f->sx[k - 1] - f->sx[k], by = f->sy[k - 1] - f->sy[k];
+                int amp = (k - 2) * 45;
+                int w = (sinLerp((t * 700 + i * 3000 + k * 3500) & 32767) * amp) >> 12;
+                x += (-by) * w / sp;
+                y += bx * w / sp;
+            }
+            px[i][k] = x >> 8;
+            py[i][k] = y >> 8;
         }
     }
+
+    // shadows first (every other segment is enough), then fish tail to head
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < BODY; k += 2)
+            shadow_circle(buf, px[i][k] + 3, py[i][k] + 4, segr[fish[i].size][k] + 1, 5);
     for (int i = 0; i < n; i++) {
         Fish *f = &fish[i];
-        for (int k = 9; k >= 0; k--) {
-            int a = (f->hi - segoff[k] + HIST) % HIST;
-            int b = (f->hi - segoff[k < 9 ? k + 1 : k] + HIST) % HIST;
-            body_line(buf, f->hx[a], f->hy[a], f->hx[b], f->hy[b], segr[f->size][k],
-                      ((k / 3) & 1) ? f->c2 : f->c1, 0);
-        }
+        for (int k = BODY - 1; k >= 0; k--)
+            fill_circle(buf, px[i][k], py[i][k], segr[f->size][k], ((k / 3) & 1) ? f->c2 : f->c1);
     }
 
     draw_pads();   // lily pads float above the fish
